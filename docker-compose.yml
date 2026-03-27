@@ -1,0 +1,127 @@
+version: "3.8"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: healthbrain
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: healthbrain
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U healthbrain"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: always
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: always
+
+  mock-exporter:
+    build: ./mock-exporter
+    ports:
+      - "9100:9100"
+    restart: always
+
+  api:
+    build: ./backend
+    ports:
+      - "8001:8001"
+    environment:
+      DATABASE_URL: postgresql+asyncpg://healthbrain:password@postgres:5432/healthbrain
+      DATABASE_URL_SYNC: postgresql://healthbrain:password@postgres:5432/healthbrain
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      MOCK_EXPORTER_URL: http://mock-exporter:9100
+      MODEL_WEIGHTS_DIR: /app/model_weights
+      LOG_LEVEL: INFO
+    volumes:
+      - model_weights:/app/model_weights
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mock-exporter:
+        condition: service_started
+    restart: always
+
+  celery-worker:
+    build: ./backend
+    command: celery -A app.workers.celery_app worker --loglevel=info --concurrency=2
+    environment:
+      DATABASE_URL: postgresql+asyncpg://healthbrain:password@postgres:5432/healthbrain
+      DATABASE_URL_SYNC: postgresql://healthbrain:password@postgres:5432/healthbrain
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      MOCK_EXPORTER_URL: http://mock-exporter:9100
+      MODEL_WEIGHTS_DIR: /app/model_weights
+    volumes:
+      - model_weights:/app/model_weights
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mock-exporter:
+        condition: service_started
+    restart: always
+
+  celery-beat:
+    build: ./backend
+    command: celery -A app.workers.celery_app beat --loglevel=info
+    environment:
+      DATABASE_URL: postgresql+asyncpg://healthbrain:password@postgres:5432/healthbrain
+      DATABASE_URL_SYNC: postgresql://healthbrain:password@postgres:5432/healthbrain
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      MOCK_EXPORTER_URL: http://mock-exporter:9100
+      MODEL_WEIGHTS_DIR: /app/model_weights
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: always
+
+  seed:
+    build: ./backend
+    command: python -m seed
+    environment:
+      DATABASE_URL: postgresql+asyncpg://healthbrain:password@postgres:5432/healthbrain
+      DATABASE_URL_SYNC: postgresql://healthbrain:password@postgres:5432/healthbrain
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      MOCK_EXPORTER_URL: http://mock-exporter:9100
+    depends_on:
+      api:
+        condition: service_started
+
+  frontend:
+    image: node:18-alpine
+    working_dir: /app
+    command: sh -c "npm install && npm run dev"
+    ports:
+      - "3001:3001"
+    volumes:
+      - ./frontend:/app
+      - frontend_node_modules:/app/node_modules
+    environment:
+      - VITE_API_URL=http://api:8001
+    depends_on:
+      - api
+
+volumes:
+  pgdata:
+  model_weights:
+  frontend_node_modules:
